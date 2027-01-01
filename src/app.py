@@ -1,15 +1,17 @@
-"""
-High School Management System API
+"""API for viewing activities and managing teacher-authorized sign-ups."""
 
-A super simple FastAPI application that allows students to view and sign up
-for extracurricular activities at Mergington High School.
-"""
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
-import os
-from pathlib import Path
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -18,6 +20,88 @@ app = FastAPI(title="Mergington High School API",
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+TEACHERS_FILE = Path(os.environ.get("TEACHERS_FILE", current_dir / "teachers.json"))
+SESSION_COOKIE = "teacher_session"
+SESSION_MAX_AGE = 8 * 60 * 60
+SESSION_COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "").lower() == "true"
+PASSWORD_HASH_ITERATIONS = 310_000
+teacher_sessions: dict[str, tuple[str, float]] = {}
+
+
+class TeacherLogin(BaseModel):
+    username: str
+    password: str
+
+
+def load_teachers() -> dict:
+    try:
+        with TEACHERS_FILE.open(encoding="utf-8") as file:
+            data = json.load(file)
+    except FileNotFoundError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher accounts are not configured",
+        ) from error
+    except json.JSONDecodeError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher accounts file is invalid",
+        ) from error
+
+    teachers = data.get("teachers") if isinstance(data, dict) else None
+    if not isinstance(teachers, dict):
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher accounts file is invalid",
+        )
+    return teachers
+
+
+def verify_teacher_password(password: str, credentials: object) -> bool:
+    if not isinstance(credentials, dict):
+        return False
+
+    salt = credentials.get("salt")
+    stored_hash = credentials.get("password_hash")
+    if not isinstance(salt, str) or not isinstance(stored_hash, str):
+        return False
+
+    try:
+        expected_hash = bytes.fromhex(stored_hash)
+        salt_bytes = bytes.fromhex(salt)
+    except ValueError:
+        return False
+
+    password_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt_bytes,
+        PASSWORD_HASH_ITERATIONS,
+    )
+    return hmac.compare_digest(password_hash, expected_hash)
+
+
+def get_teacher_session(request: Request) -> str | None:
+    token = request.cookies.get(SESSION_COOKIE)
+    if token is None:
+        return None
+
+    session = teacher_sessions.get(token)
+    if session is None:
+        return None
+
+    username, expires_at = session
+    if expires_at <= time.time():
+        teacher_sessions.pop(token, None)
+        return None
+    return username
+
+
+def require_teacher(request: Request) -> None:
+    if get_teacher_session(request) is None:
+        raise HTTPException(status_code=401, detail="Teacher login required")
+
 
 # In-memory activity database
 activities = {
@@ -88,9 +172,63 @@ def get_activities():
     return activities
 
 
+@app.get("/auth/me")
+def get_auth_status(request: Request):
+    username = get_teacher_session(request)
+    if username is None:
+        return {"authenticated": False}
+    return {"authenticated": True, "username": username}
+
+
+@app.post("/auth/login")
+def teacher_login(credentials: TeacherLogin, response: Response):
+    teachers = load_teachers()
+    if not verify_teacher_password(
+        credentials.password,
+        teachers.get(credentials.username),
+    ):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    now = time.time()
+    for token, (_, expires_at) in list(teacher_sessions.items()):
+        if expires_at <= now:
+            teacher_sessions.pop(token, None)
+
+    token = secrets.token_urlsafe(32)
+    teacher_sessions[token] = (
+        credentials.username,
+        now + SESSION_MAX_AGE,
+    )
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        max_age=SESSION_MAX_AGE,
+        httponly=True,
+        secure=SESSION_COOKIE_SECURE,
+        samesite="strict",
+    )
+    return {"message": "Logged in successfully"}
+
+
+@app.post("/auth/logout")
+def teacher_logout(request: Request, response: Response):
+    token = request.cookies.get(SESSION_COOKIE)
+    if token is not None:
+        teacher_sessions.pop(token, None)
+    response.delete_cookie(
+        key=SESSION_COOKIE,
+        httponly=True,
+        secure=SESSION_COOKIE_SECURE,
+        samesite="strict",
+    )
+    return {"message": "Logged out"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, request: Request):
     """Sign up a student for an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +249,10 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, request: Request):
     """Unregister a student from an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
